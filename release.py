@@ -105,6 +105,9 @@ def git_commit_and_tag(version):
     r = subprocess.run(["git", "tag", "-l", tag], capture_output=True, text=True, cwd=PROJECT_DIR)
     if r.stdout.strip() == tag:
         subprocess.run(["git", "tag", "-d", tag], cwd=PROJECT_DIR)
+    r = subprocess.run(["git", "ls-remote", "--tags", "origin", tag], capture_output=True, text=True, cwd=PROJECT_DIR)
+    if r.stdout.strip():
+        subprocess.run(["git", "push", "origin", f":refs/tags/{tag}"], cwd=PROJECT_DIR)
     run(["git", "add", "-A"])
     r = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=PROJECT_DIR)
     if r.returncode != 0:

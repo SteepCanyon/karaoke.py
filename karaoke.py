@@ -36,7 +36,7 @@ except Exception as e:
 
 TPWS_PROXY = "socks5h://127.0.0.1:9876"
 TPWS_PORT = 9876
-APP_VERSION = "1.0.32"
+APP_VERSION = "1.0.33"
 GITHUB_REPO = "SteepCanyon/karaoke.py"
 
 def resource_path(relative_path):
@@ -99,7 +99,24 @@ def get_nsview(tk_widget):
         return f(ctypes.c_void_p(tk_widget.winfo_id()))
     except Exception: return None
 
+class _SkipAttempt(Exception):
+    """Ошибка, при которой повторять этот способ бессмысленно."""
+    pass
+
+
 class KaraokeApp:
+    SKIP_MARKERS = (
+        'requested format is not available',
+        'sign in to confirm',
+        'video unavailable',
+        'this video is unavailable',
+        'private video',
+        'not available in your country',
+        'members-only',
+        'has been removed',
+        'account has been terminated',
+    )
+
     def __init__(self, root):
         self.root = root
         self.root.title(f"Караоке-плеер v{APP_VERSION}")
@@ -167,7 +184,6 @@ class KaraokeApp:
 
     def _load_config(self):
         defaults = {
-            "auto_mode": True,
             "use_cookies": False,
             "use_pot": False,
             "strategy": ["--split-pos=midsld", "--oob"],
@@ -401,14 +417,6 @@ class KaraokeApp:
                        variable=self.extended_search_var, 
                        bg=bg, fg=fg, selectcolor=entry_bg, activebackground=bg, activeforeground=fg).pack(anchor=tk.W, pady=(0, 15))
 
-        self.auto_mode_var = tk.BooleanVar(value=self.config.get("auto_mode", True))
-        self.auto_check = tk.Checkbutton(
-            frame, text="🔄 Авто-режим (простой → куки → 18+)",
-            variable=self.auto_mode_var, command=self._toggle_auto_mode,
-            bg=bg, fg=fg, selectcolor=entry_bg, activebackground=bg, activeforeground=fg,
-            font=("Segoe UI", 10, "bold"))
-        self.auto_check.pack(anchor=tk.W, pady=(0, 10))
-
         self.use_cookies_var = tk.BooleanVar(value=self.config.get("use_cookies", False))
         self.cookies_check = tk.Checkbutton(
             frame, text="🔓 Обход ограничений YouTube (включить куки)", 
@@ -448,8 +456,6 @@ class KaraokeApp:
         if self.use_cookies_var.get():
             self.cookie_options_frame.pack(fill=tk.X, pady=(0, 15))
 
-        self._toggle_auto_mode()
-
         tk.Label(frame, text="Папка для скачивания:", fg=fg, bg=bg, font=("Segoe UI", 10, "bold")).pack(anchor=tk.W, pady=(0, 5))
         folder_frame = tk.Frame(frame, bg=bg)
         folder_frame.pack(fill=tk.X, pady=(0, 15))
@@ -479,17 +485,6 @@ class KaraokeApp:
         tk.Label(frame, text=f"Версия: {APP_VERSION}", fg="#888", bg=bg).pack(anchor=tk.W)
         tk.Button(frame, text="🌐 GitHub", bg="#333", fg=fg, relief=tk.FLAT, command=lambda: webbrowser.open(f"https://github.com/{GITHUB_REPO}")).pack(anchor=tk.W, pady=(5, 0))
 
-    def _toggle_auto_mode(self):
-        auto = self.auto_mode_var.get()
-        state = tk.DISABLED if auto else tk.NORMAL
-        self.cookies_check.config(state=state)
-        self.pot_check.config(state=state)
-        if auto:
-            self.cookie_combo.config(state="readonly")
-            self.cookie_options_frame.pack(fill=tk.X, pady=(0, 15), after=self.cookies_check)
-        else:
-            self._toggle_cookie_options()
-
     def _toggle_cookie_options(self):
         if self.use_cookies_var.get():
             self.cookie_options_frame.pack(fill=tk.X, pady=(0, 15), after=self.cookies_check)
@@ -514,7 +509,6 @@ class KaraokeApp:
         self.config = self._load_config()
         
         # Обновляем UI
-        self.auto_mode_var.set(self.config.get("auto_mode", True))
         self.use_cookies_var.set(self.config.get("use_cookies", False))
         self.use_pot_var.set(self.config.get("use_pot", False))
         self.extended_search_var.set(self.config.get("extended_search", True))
@@ -533,14 +527,13 @@ class KaraokeApp:
             else: self.proxy_url = None
             self.update_zapret_status()
 
-        self._toggle_auto_mode()
+        self._toggle_cookie_options()
         messagebox.showinfo("Готово", "Настройки сброшены! Попробуй поиск и скачивание снова.")
 
     def _save_settings(self):
         old_strategy = self.config.get("strategy")
         old_folder = self.download_folder
 
-        self.config["auto_mode"] = self.auto_mode_var.get()
         self.config["use_cookies"] = self.use_cookies_var.get()
         self.config["use_pot"] = self.use_pot_var.get()
         self.config["strategy"] = self.strategies_map.get(self.strategy_var.get(), ["--split-pos=midsld", "--oob"])
@@ -705,101 +698,175 @@ class KaraokeApp:
         else:
             self._play_local(item)
 
-    def _progress_hook(self, d):
-        if d['status'] == 'downloading':
-            self.log_to_ui(f"📥 {d.get('_percent_str', '0%').strip()} | {d.get('_speed_str', 'N/A').strip()}")
-        elif d['status'] == 'finished':
-            self.log_to_ui("🔗 Завершено, склеиваем...")
+    def _clean(self, s):
+        return re.sub(r'\x1b\[[0-9;]*m', '', str(s)).strip()
 
-    def _build_profiles(self):
-        pot_opts = {
+    def _make_progress_hook(self, state, label):
+        def hook(d):
+            status = d.get('status')
+            if status == 'downloading':
+                now = time.time()
+                got = d.get('downloaded_bytes') or 0
+                if got > state.get('bytes', 0):
+                    state['bytes'] = got
+                    state['last_move'] = now
+                if now - state.get('last_log', 0) >= 2.0:
+                    state['last_log'] = now
+                    self.log_to_ui(f"📥 {label}: {self._clean(d.get('_percent_str', '?'))} | {self._clean(d.get('_speed_str', '?'))}")
+            elif status == 'finished':
+                self.log_to_ui(f"📥 {label}: поток получен, склеиваем...")
+        return hook
+
+    def _build_attempts(self, fmt):
+        cookie_opt = self._get_cookie_opt(force=True)
+        pot_base = {
             'remote_components': ['ejs:github'],
             'source_address': '0.0.0.0',
         }
-        cookie_opt = self._get_cookie_opt(force=True)
+        main_clients = ['visionos', 'ios_producer', 'android_vr', 'web']
+        old_clients = ['web', 'ios', 'android']
 
-        if not self.config.get("auto_mode", True):
-            use_cookies = self.config.get("use_cookies", False)
-            use_pot = self.config.get("use_pot", False)
-            opts = {}
-            clients = ['web', 'ios', 'android']
-            name = "простой"
-            if use_cookies:
-                opts.update(self._get_cookie_opt())
-                clients = ['web', 'ios']
-                name = "куки"
-            if use_pot:
-                opts.update(pot_opts)
-                clients = ['web_creator']
-                name = "18+"
-            opts['extractor_args'] = {'youtube': {'player_client': clients}}
-            return [(name, opts, use_pot)]
+        profiles = []
+        if self.config.get("use_pot", False) and self.node_server_dir:
+            profiles.append(("18+", dict(pot_base, **cookie_opt), True, [['web_creator']]))
+        if self.config.get("use_cookies", False) and cookie_opt:
+            profiles.append(("куки", dict(cookie_opt), False, [['web', 'ios'], ['visionos', 'android_vr']]))
+        profiles.append(("простой", {}, False, [main_clients, old_clients]))
+        if cookie_opt and not any(p[0] == "куки" for p in profiles):
+            profiles.append(("куки", dict(cookie_opt), False, [['web', 'ios'], ['visionos', 'android_vr']]))
+        if self.node_server_dir and not any(p[0] == "18+" for p in profiles):
+            profiles.append(("18+", dict(pot_base, **cookie_opt), True, [['web_creator']]))
 
-        profiles = [("простой", {'extractor_args': {'youtube': {'player_client': ['web', 'ios', 'android']}}}, False)]
-        if cookie_opt:
-            opts = dict(cookie_opt)
-            opts['extractor_args'] = {'youtube': {'player_client': ['web', 'ios']}}
-            profiles.append(("куки", opts, False))
-        if self.node_server_dir:
-            opts = dict(pot_opts)
-            opts.update(cookie_opt)
-            opts['extractor_args'] = {'youtube': {'player_client': ['web_creator']}}
-            profiles.append(("18+", opts, True))
-        return profiles
+        formats = [fmt]
+        for f in ('18', 'b'):
+            if f not in formats:
+                formats.append(f)
 
-    def _download(self, video_id, auto_play):
-        url = f"https://youtu.be/{video_id}"
-        outtmpl = os.path.join(self.temp_dir, '%(title)s.%(ext)s')
-        
+        attempts = []
+        for pname, popts, pot, client_variants in profiles:
+            for clients in client_variants:
+                for f in formats:
+                    o = dict(popts)
+                    o['extractor_args'] = {'youtube': {'player_client': clients}}
+                    o['format'] = f
+                    attempts.append((f"{pname} · {'+'.join(clients)} · {f}", o, pot))
+        return attempts
+
+    def _is_skip_error(self, msg):
+        low = str(msg).lower()
+        return any(m in low for m in self.SKIP_MARKERS)
+
+    def _first_line(self, msg):
+        lines = [l for l in str(msg).splitlines() if l.strip()]
+        return self._clean(lines[0])[:140] if lines else "ошибка"
+
+    def _fmt_size(self, n):
+        n = float(n or 0)
+        if n < 1024:
+            return f"{int(n)} Б"
+        for unit in ('КБ', 'МБ', 'ГБ'):
+            n /= 1024.0
+            if n < 1024 or unit == 'ГБ':
+                return f"{n:.1f} {unit}"
+        return f"{n:.1f} ГБ"
+
+    def _friendly_error(self, err):
+        low = str(err or '').lower()
+        if 'requested format is not available' in low:
+            return "YouTube не отдаёт поток для этого видео. Попробуйте позже или другое видео"
+        if 'sign in to confirm' in low:
+            return "Нужна авторизация YouTube — включите куки или режим 18+"
+        if '403' in low:
+            return "YouTube отклонил загрузку (403). Попробуйте позже"
+        if 'not available in your country' in low:
+            return "Видео недоступно в вашем регионе"
+        return self._first_line(err) if err else "скачивание не удалось"
+
+    def _pick_downloaded_path(self, info):
+        path = None
+        for rd in (info or {}).get('requested_downloads') or []:
+            fp = rd.get('filepath')
+            if fp and os.path.exists(fp) and os.path.getsize(fp) > 0:
+                path = fp
+        if not path:
+            cands = [os.path.join(self.temp_dir, f) for f in os.listdir(self.temp_dir)
+                     if not f.endswith('.part') and f.endswith(('.mp4', '.mkv', '.webm', '.m4a', '.mp3'))]
+            if cands:
+                path = max(cands, key=os.path.getsize)
+        return path
+
+    def _attempt_with_resume(self, label, opts, url, rounds=2):
+        state = {'bytes': 0, 'last_move': time.time(), 'last_log': 0}
+        for i in range(rounds):
+            state['last_move'] = time.time()
+            state['last_log'] = 0
+            o = {
+                'quiet': True,
+                'no_warnings': True,
+                'outtmpl': os.path.join(self.temp_dir, '%(title)s.%(ext)s'),
+                'nopart': False,
+                'continuedl': True,
+                'progress_hooks': [self._make_progress_hook(state, label)],
+                'socket_timeout': 20,
+                'retries': 1,
+                'fragment_retries': 5,
+                'http_chunk_size': 2097152,
+                'check_formats': 'selected',
+                'concurrent_fragment_downloads': 4,
+            }
+            o.update(opts)
+            if self.proxy_url:
+                o['proxy'] = self.proxy_url
+            try:
+                with yt_dlp.YoutubeDL(o) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                path = self._pick_downloaded_path(info)
+                if path:
+                    return path
+            except Exception as e:
+                msg = str(e)
+                if self._is_skip_error(msg):
+                    raise _SkipAttempt(self._first_line(msg))
+                if i + 1 < rounds and state['bytes'] > 0:
+                    self.log_to_ui(f"⚠️ {label}: обрыв на {self._fmt_size(state['bytes'])} — докачиваю с этого места")
+                else:
+                    self.log_to_ui(f"⚠️ {label}: {self._first_line(msg)}")
+                    break
         for f in os.listdir(self.temp_dir):
             try: os.remove(os.path.join(self.temp_dir, f))
             except Exception: pass
+        return None
 
+    def _download_smart(self, url):
         fmt = self.config.get("format", "bv*+ba/b")
-        
-        base_opts = {
-            'quiet': True,
-            'outtmpl': outtmpl,
-            'nopart': True,
-            'progress_hooks': [self._progress_hook],
-            'socket_timeout': 30,                   # Таймаут 30 сек
-            'retries': 3,                           # 3 попытки при обрыве, дальше — следующий формат
-            'fragment_retries': 20,
-            'http_chunk_size': 2097152,            # Качаем кусками по 2 МБ (лечит обрывы)
-            'check_formats': 'selected',           # не брать форматы без прямого URL
-            'concurrent_fragment_downloads': 4,    # HLS: 4 куска параллельно
-        }
+        last_err = None
+        for label, opts, needs_pot in self._build_attempts(fmt):
+            if needs_pot and not self._ensure_pot_server():
+                self.log_to_ui("⚠️ POT сервер недоступен — пропускаю 18+")
+                continue
+            self.log_to_ui(f"🎛 Способ: {label}")
+            try:
+                path = self._attempt_with_resume(label, opts, url)
+                if path:
+                    return path
+            except _SkipAttempt as e:
+                last_err = e
+                self.log_to_ui(f"⚠️ {label}: {e}")
+            except Exception as e:
+                last_err = e
+                self.log_to_ui(f"⚠️ {label}: {self._first_line(e)}")
+        raise Exception(self._friendly_error(str(last_err)) if last_err else "скачивание не удалось")
 
-        if self.proxy_url:
-            base_opts['proxy'] = self.proxy_url
-
+    def _download(self, video_id, auto_play):
+        url = f"https://youtu.be/{video_id}"
+        for f in os.listdir(self.temp_dir):
+            try: os.remove(os.path.join(self.temp_dir, f))
+            except Exception: pass
         try:
             self.log_to_ui(f"📥 Запуск скачивания: {video_id}")
-            temp_path = None
-            last_err = None
-            for name, extra, needs_pot in self._build_profiles():
-                if needs_pot and not self._ensure_pot_server():
-                    self.log_to_ui("⚠️ POT сервер недоступен — пропускаю 18+")
-                    continue
-                opts = dict(base_opts)
-                opts.update(extra)
-                self.log_to_ui(f"🎛 Режим: {name}")
-                try:
-                    temp_path = self._download_with_fallback(opts, fmt, url)
-                    if temp_path:
-                        break
-                except Exception as e:
-                    last_err = e
-                    msg = str(e)
-                    self.log_to_ui(f"⚠️ Режим «{name}»: {msg.splitlines()[0][:120]}")
-                    for f in os.listdir(self.temp_dir):
-                        try: os.remove(os.path.join(self.temp_dir, f))
-                        except Exception: pass
-                    if self._is_fatal(msg):
-                        break
-            if not temp_path:
-                raise Exception(self._friendly_error(last_err))
-
+            temp_path = self._download_smart(url)
+            if not temp_path or not os.path.exists(temp_path):
+                raise Exception("Файл не найден")
             dest = os.path.join(self.download_folder, f"{self._get_next_number():02d} - {os.path.basename(temp_path)}")
             shutil.move(temp_path, dest)
             self.video_cache[video_id] = dest
@@ -814,71 +881,6 @@ class KaraokeApp:
         except Exception as e:
             self.log_to_ui(f"❌ ОШИБКА: {e}")
             self.root.after(0, lambda err=str(e): self.status_lbl.config(text=f"Ошибка: {err}", fg="red"))
-
-    FATAL_MARKERS = (
-        'private video', 'video unavailable', 'this video is unavailable',
-        'not available in your country', 'members-only', 'has been removed',
-        'account has been terminated',
-    )
-
-    def _is_fatal(self, text):
-        low = str(text).lower()
-        return any(m in low for m in self.FATAL_MARKERS)
-
-    def _friendly_error(self, err):
-        low = str(err or "").lower()
-        if 'requested format is not available' in low:
-            return "YouTube не отдаёт поток для этого видео. Попробуйте позже или другое видео"
-        if 'sign in to confirm' in low:
-            return "Нужна авторизация YouTube — включите куки или режим 18+"
-        if '403' in low:
-            return "YouTube отклонил загрузку (403). Попробуйте позже"
-        if 'not available in your country' in low:
-            return "Видео недоступно в вашем регионе"
-        text = str(err or "").splitlines()
-        return text[0][:160] if text else "скачивание не удалось"
-
-    def _download_with_fallback(self, ydl_opts, fmt, url):
-        attempts = [
-            ("настройка", {'format': fmt}),
-            ("формат 18", {'format': '18'}),
-            ("лучшее связное", {'format': 'b', 'format_sort': ['res:480']}),
-        ]
-        if any(k in ydl_opts for k in ('cookiefile', 'cookiesfrombrowser')) or self.config.get("use_cookies", False):
-            attempts.append(("HLS-поток", {'format': 'b[protocol^=m3u8]/bv*+ba/b'}))
-        last_err = None
-        for name, extra in attempts:
-            opts = dict(ydl_opts)
-            opts.update(extra)
-            opts['format_sort'] = opts.get('format_sort') or ['proto:https']
-            try:
-                if name != "настройка":
-                    self.log_to_ui(f"🔁 Попытка: {name}")
-                with yt_dlp.YoutubeDL(opts) as ydl:
-                    info = ydl.extract_info(url, download=True)
-                path = None
-                for rd in info.get('requested_downloads') or []:
-                    if rd.get('filepath') and os.path.exists(rd['filepath']):
-                        path = rd['filepath']
-                if not path:
-                    candidates = [os.path.join(self.temp_dir, f) for f in os.listdir(self.temp_dir)
-                                  if f.endswith(('.mp4', '.mkv', '.webm', '.m4a', '.mp3'))]
-                    if candidates:
-                        path = max(candidates, key=os.path.getsize)
-                if path and os.path.exists(path) and os.path.getsize(path) > 0:
-                    return path
-            except Exception as e:
-                last_err = e
-                msg = str(e)
-                self.log_to_ui(f"⚠️ {name}: {msg.splitlines()[0][:120]}")
-                for f in os.listdir(self.temp_dir):
-                    try: os.remove(os.path.join(self.temp_dir, f))
-                    except Exception: pass
-                low = msg.lower()
-                if 'requested format is not available' in low or self._is_fatal(low):
-                    break
-        raise Exception(str(last_err).splitlines()[0] if last_err else "скачивание не удалось")
-
 
     def _get_screens(self):
         if not IS_MAC: return None
